@@ -12,7 +12,9 @@ from scrapy.http.response import Response
 from scrapy.pipelines.files import FSFilesStore, FTPFilesStore, GCSFilesStore, S3FilesStore
 from scrapy.pipelines.media import MediaPipeline
 from scrapy.settings import Settings
+from scrapy.utils.log import failure_to_exc_info
 from twisted.internet.defer import Deferred
+from twisted.python.failure import Failure
 from typing_extensions import Any, Dict, Protocol, Self, Tuple, Type, Union, cast
 
 from scrapy_webarchive.constants import TIMESTAMP_DT_FORMAT, WARC_DT_FORMAT, WEBARCHIVE_META_KEY
@@ -230,7 +232,17 @@ class WaczExporter:
         if backpressure_count:
             self.stats.set_value("webarchive/exporter/upload_backpressure", backpressure_count, spider=spider)
 
+        if closing is not None:
+            closing.addErrback(self._closing_failed)
+
         return closing
+
+    def _closing_failed(self, failure: Failure) -> None:
+        """Called when the WACZ could not be completed at its destination. The sink has cleaned up by then."""
+
+        logger.error("Failed to write WACZ to %s", self.export_uri, exc_info=failure_to_exc_info(failure))
+        self._failed = True
+        self.stats.set_value("webarchive/exporter/failed", True)
 
     def _export_failed(self) -> None:
         """Give up on the export after an error (to be called while handling it), and discard what was written."""

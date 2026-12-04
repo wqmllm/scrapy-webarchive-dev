@@ -11,6 +11,7 @@ from scrapy.exceptions import NotConfigured
 from scrapy.http import Request, Response
 from scrapy.pipelines.files import FSFilesStore, FTPFilesStore, GCSFilesStore, S3FilesStore
 from scrapy.utils.test import get_crawler
+from twisted.internet.defer import Deferred
 
 from scrapy_webarchive.exceptions import WaczExportException
 from scrapy_webarchive.extensions import WaczExporter
@@ -183,11 +184,30 @@ class TestWaczExporterExtension:
         extension.spider_opened(crawler.spider)
 
         # Destinations that need time to complete the archive return a Deferred, which Scrapy waits for.
-        extension.sink.close = mock.Mock(return_value="deferred")
+        deferred = Deferred()
+        extension.sink.close = mock.Mock(return_value=deferred)
         extension.sink.backpressure_count = 3
 
-        assert extension.spider_closed(crawler.spider) == "deferred"
+        assert extension.spider_closed(crawler.spider) is deferred
         assert crawler.stats.get_value("webarchive/exporter/upload_backpressure") == 3
+
+        deferred.callback(None)
+        assert "webarchive/exporter/failed" not in crawler.stats.get_stats()
+
+    def test_failure_of_deferred_at_closing(self, tmp_path):
+        extension, crawler = _get_extension({"SW_EXPORT_URI": f"{tmp_path}/archive.wacz"})
+        extension.spider_opened(crawler.spider)
+
+        deferred = Deferred()
+        extension.sink.close = mock.Mock(return_value=deferred)
+        results = []
+        extension.spider_closed(crawler.spider).addBoth(results.append)
+
+        deferred.errback(WaczExportException("Upload failed"))
+
+        # The failure is logged and counted, it is not passed on to Scrapy as an error of the extension itself.
+        assert results == [None]
+        assert crawler.stats.get_value("webarchive/exporter/failed") is True
 
     @pytest.mark.parametrize("exception", [WaczExportException("Upload failed"), OSError("No space left on device")])
     def test_failure_while_writing_aborts_export_and_closes_spider(self, tmp_path, exception):
