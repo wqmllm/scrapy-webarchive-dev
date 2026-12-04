@@ -33,6 +33,9 @@ all = ["boto3", "google-cloud-storage"]
 Documentation = "https://developers.thequestionmark.org/scrapy-webarchive/"
 Repository = "https://github.com/q-m/scrapy-webarchive"
 
+[tool.setuptools.packages.find]
+include = ["scrapy_webarchive*"]
+
 [tool.ruff]
 exclude = [
     ".bzr",
