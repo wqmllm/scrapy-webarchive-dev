@@ -5,7 +5,7 @@ import pytest
 
 from scrapy_webarchive.wacz.storages import S3ZipStorageHandler
 
-from ..fakes import FakeS3Client, SparseBytes
+from ..fakes import FakeS3Client, SparseBytes, get_s3_handler
 
 
 class OffsetSink:
@@ -37,7 +37,7 @@ def _s3_handler(offset: int) -> S3ZipStorageHandler:
 
     s3_client = FakeS3Client()
     s3_client.objects[("bucket", "path/archive.wacz")] = SparseBytes(offset, bytes(sink.data))
-    return S3ZipStorageHandler("s3://bucket/path/archive.wacz", s3_client)
+    return get_s3_handler("s3://bucket/path/archive.wacz", s3_client)
 
 
 # The second case has all entries, the central directory and the end of central directory located beyond 4 GiB,
