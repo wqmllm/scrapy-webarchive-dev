@@ -2,6 +2,8 @@
 
 ## [next] - xxxx-xx-xx
 
+- Fix reading WACZ archives larger than 4 GiB from S3
+
 ## [0.5.3] - 2026-06-18
 
 - Make headers case-insensitive ([#45](https://github.com/q-m/scrapy-webarchive/issues/45))

@@ -120,7 +120,8 @@ class RemoteZipStorageHandler(ZipStorageHandler):
         locator_offset = eocd_offset - 20
         range_bytes = f"bytes={locator_offset}-{eocd_offset - 1}"
         locator = self.get_object(range_bytes)
-        return zip_utils.find_zip64_eocd(locator) + locator_offset
+        # The locator holds the position of the ZIP64 EOCD counted from the start of the file.
+        return zip_utils.find_zip64_eocd(locator)
 
     def _get_file_header_length(self, offset: int) -> int:
         """Retrieve the length of a file header from the ZIP file."""

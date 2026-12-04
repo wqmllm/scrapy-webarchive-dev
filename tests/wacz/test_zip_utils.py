@@ -1,4 +1,6 @@
+import io
 import struct
+import zipfile
 
 import pytest
 
@@ -103,11 +105,99 @@ def test_parse_central_directory():
     }
 
 
+def _central_directory(tamper):
+    """Build a ZIP with two small entries, let `tamper` adjust the entry metadata, and return its central directory."""
+
+    buffer = io.BytesIO()
+    zip_file = zipfile.ZipFile(buffer, "w")
+    zip_file.writestr("archive/example.warc.gz", b"x" * 10)
+    zip_file.writestr("indexes/index.cdxj", b"y" * 20)
+    tamper(*zip_file.filelist)
+    zip_file.close()
+
+    data = buffer.getvalue()
+    eocd = data[zip_utils.find_eocd(data):]
+    cd_start, cd_size = zip_utils.parse_eocd(eocd)
+    return data[cd_start:cd_start + cd_size]
+
+
+def test_parse_central_directory_zipfile():
+    central_directory = _central_directory(lambda warc, index: None)
+    entries = zip_utils.parse_central_directory(central_directory, lambda offset: 30)
+
+    assert entries["archive/example.warc.gz"] == {"header_offset": 0, "file_header_length": 30, "compressed_size": 10}
+    assert entries["indexes/index.cdxj"]["compressed_size"] == 20
+    assert entries["indexes/index.cdxj"]["header_offset"] > 0
+
+
+def test_parse_central_directory_zip64_size():
+    large = 5 * 1024 ** 3
+
+    def tamper(warc, index):
+        warc.file_size = warc.compress_size = large
+
+    central_directory = _central_directory(tamper)
+    entries = zip_utils.parse_central_directory(central_directory, lambda offset: 30)
+
+    assert entries["archive/example.warc.gz"]["compressed_size"] == large
+    assert entries["archive/example.warc.gz"]["header_offset"] == 0
+    assert entries["indexes/index.cdxj"]["compressed_size"] == 20
+
+
+def test_parse_central_directory_zip64_offset():
+    large = 5 * 1024 ** 3
+
+    def tamper(warc, index):
+        index.header_offset = large
+
+    central_directory = _central_directory(tamper)
+    entries = zip_utils.parse_central_directory(central_directory, lambda offset: 30)
+
+    assert entries["archive/example.warc.gz"]["header_offset"] == 0
+    assert entries["indexes/index.cdxj"] == {"header_offset": large, "file_header_length": 30, "compressed_size": 20}
+
+
+def test_parse_central_directory_zip64_size_and_offset():
+    large = 5 * 1024 ** 3
+
+    def tamper(warc, index):
+        index.file_size = index.compress_size = large + 1
+        index.header_offset = large + 2
+
+    central_directory = _central_directory(tamper)
+    entries = zip_utils.parse_central_directory(central_directory, lambda offset: 30)
+
+    assert entries["indexes/index.cdxj"]["compressed_size"] == large + 1
+    assert entries["indexes/index.cdxj"]["header_offset"] == large + 2
+
+
+def test_parse_central_directory_skips_file_comment():
+    def tamper(warc, index):
+        warc.comment = b"a comment"
+
+    central_directory = _central_directory(tamper)
+    entries = zip_utils.parse_central_directory(central_directory, lambda offset: 30)
+
+    assert set(entries) == {"archive/example.warc.gz", "indexes/index.cdxj"}
+
+
 def test_read_zip64_extra_field():
-    central_directory = b"A" * 46 + struct.pack("<HH", 0x0001, 16) + struct.pack("<Q", 5000)
-    compressed_size = zip_utils.read_zip64_extra_field(central_directory, 0)
-    assert compressed_size == 5000
+    placeholder = zip_utils.ZIP64_PLACEHOLDER
+
+    # All three values are stored in the extra field.
+    extra_field = struct.pack("<HHQQQ", 0x0001, 24, 5000, 4000, 3000)
+    assert zip_utils.read_zip64_extra_field(extra_field, placeholder, placeholder, placeholder) == (5000, 4000, 3000)
+
+    # Only the values that are set to the placeholder are stored, here the header offset.
+    extra_field = struct.pack("<HHQ", 0x0001, 8, 3000)
+    assert zip_utils.read_zip64_extra_field(extra_field, 50, 40, placeholder) == (50, 40, 3000)
+
+    # Other extra fields can precede the ZIP64 one.
+    extra_field = struct.pack("<HH", 0x5455, 5) + b"\x00" * 5 + struct.pack("<HHQQ", 0x0001, 16, 5000, 4000)
+    assert zip_utils.read_zip64_extra_field(extra_field, placeholder, placeholder, 30) == (5000, 4000, 30)
 
     with pytest.raises(ValueError, match="ZIP64 extra field not found"):
-        central_directory = b"A" * 46 + struct.pack("<HH", 0x0002, 16)
-        zip_utils.read_zip64_extra_field(central_directory, 0)
+        zip_utils.read_zip64_extra_field(struct.pack("<HH", 0x0002, 0), placeholder, placeholder, 30)
+
+    with pytest.raises(ValueError, match="ZIP64 extra field is too short"):
+        zip_utils.read_zip64_extra_field(struct.pack("<HHQ", 0x0001, 8, 5000), placeholder, placeholder, 30)
