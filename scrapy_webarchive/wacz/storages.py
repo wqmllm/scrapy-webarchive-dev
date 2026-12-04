@@ -65,12 +65,10 @@ class LocalZipStorageHandler(ZipStorageHandler):
 
         with self.zip_file.open(file_name) as file_obj:
             file_obj.seek(offset)
+            # Only this part, not the rest of the file: that can be large, and is costly to decompress.
+            data = file_obj.read(size)
 
-            if file_name.endswith(".gz"):
-                with gzip.open(file_obj) as gz_file:
-                    return gz_file.read()
-
-            return file_obj.read()
+        return gzip.decompress(data) if file_name.endswith(".gz") else data
 
     def fetch_file(self, file_name: str) -> bytes:
         if file_name not in self.zip_file.namelist():

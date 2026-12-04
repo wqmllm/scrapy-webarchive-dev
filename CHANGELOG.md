@@ -11,6 +11,7 @@
 - Sort the index of the WACZ. When crawling with `SW_WACZ_CRAWL`, responses of a newly written WACZ come in that order, no longer in the order they were crawled in
 - Add `SW_EXPORT_S3_PART_SIZE`
 - Fix reading WACZ archives larger than 4 GiB from S3
+- Fix slow reading from large local WACZ archives, where everything after a response in its WARC file was read too
 
 ## [0.5.3] - 2026-06-18
 
