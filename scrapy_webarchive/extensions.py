@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 from io import BytesIO
 
@@ -14,7 +15,8 @@ from scrapy.settings import Settings
 from twisted.internet.defer import Deferred
 from typing_extensions import Any, Dict, Protocol, Self, Tuple, Type, Union, cast
 
-from scrapy_webarchive.constants import WARC_DT_FORMAT, WEBARCHIVE_META_KEY
+from scrapy_webarchive.constants import TIMESTAMP_DT_FORMAT, WARC_DT_FORMAT, WEBARCHIVE_META_KEY
+from scrapy_webarchive.exceptions import WaczExportException
 from scrapy_webarchive.models import WarcMetadata
 from scrapy_webarchive.utils import (
     get_archive_uri_template_dt_variables,
@@ -22,8 +24,11 @@ from scrapy_webarchive.utils import (
     get_scheme_from_uri,
     is_uri_directory,
 )
-from scrapy_webarchive.wacz.creator import WaczFileCreator
+from scrapy_webarchive.wacz.sinks import WaczSink, create_sink
+from scrapy_webarchive.wacz.writers import WaczFileWriter
 from scrapy_webarchive.warc.writers import WarcFileWriter
+
+logger = logging.getLogger(__name__)
 
 
 class FilesStoreProtocol(Protocol):
@@ -44,9 +49,15 @@ class FilesStoreProtocol(Protocol):
 
 
 class WaczExporter:
-    """WACZ exporter extension that writes spider requests/responses as WARC and later compiles them to a WACZ."""
+    """
+    WACZ exporter extension that writes spider requests/responses as WARC records to a WACZ.
 
-    wacz_fname = None
+    The WACZ is written to its destination while the spider is running, and completed when the spider closes.
+    """
+
+    CLOSE_REASON = "wacz_export_failed"
+    DEFAULT_WARC_MAX_SIZE = 1000 * 1000 * 1000
+
     STORE_SCHEMES: Dict[str, Type[FilesStoreProtocol]] = {
         "": FSFilesStore,
         "file": FSFilesStore,
@@ -66,19 +77,14 @@ class WaczExporter:
         self.spider_name = crawler.spidercls.name if hasattr(crawler.spidercls, "name") else crawler.spider.name
 
         # Get the store URI and configure the WACZ filename
-        self.store_uri, self.wacz_fname  = self._retrieve_store_uri_and_wacz_fname()
+        self.store_uri, self.wacz_fname = self._retrieve_store_uri_and_wacz_fname()
 
-        # Initialize store, writer and creator
+        # Initialize the store. The sink and writers follow when the spider opens, as they start writing right away.
         self.store: FilesStoreProtocol = self._get_store(self.store_uri)
-        self.writer = WarcFileWriter(collection_name=self.spider_name)
-        self.wacz_creator = WaczFileCreator(
-            store=self.store,
-            warc_fname=self.writer.warc_fname,
-            wacz_fname=self.wacz_fname,
-            collection_name=self.spider_name,
-            title=self.settings["SW_WACZ_TITLE"],
-            description=self.settings["SW_WACZ_DESCRIPTION"],
-        )
+        self.sink: Union[WaczSink, None] = None
+        self.wacz_writer: Union[WaczFileWriter, None] = None
+        self.writer: Union[WarcFileWriter, None] = None
+        self._failed = False
 
     def _check_configuration_prerequisites(self) -> None:
         """raises NotConfigured if essential settings or middleware configurations are incorrect."""
@@ -95,7 +101,7 @@ class WaczExporter:
         ):
             raise NotConfigured("WACZ exporter is disabled when scraping from a WACZ archive.")
 
-    def _retrieve_store_uri_and_wacz_fname(self) -> Tuple[str, Union[str, None]]:
+    def _retrieve_store_uri_and_wacz_fname(self) -> Tuple[str, str]:
         """Sets up the export URI based on configuration and spider context."""
 
         export_uri = self.settings["SW_EXPORT_URI"].format(
@@ -104,7 +110,7 @@ class WaczExporter:
         )
 
         if is_uri_directory(export_uri):
-            return export_uri, None
+            return export_uri, f"{self.spider_name}-{get_formatted_dt_string(format=TIMESTAMP_DT_FORMAT)}.wacz"
         else:
             export_uri, wacz_fname = os.path.split(export_uri)
             return f"{export_uri}/", wacz_fname
@@ -155,23 +161,52 @@ class WaczExporter:
 
         return cls(settings=settings, crawler=crawler)
 
-    def spider_opened(self) -> None:
-        self.writer.write_warcinfo(robotstxt_obey=self.settings["ROBOTSTXT_OBEY"])
+    def spider_opened(self, spider: Spider) -> None:
+        try:
+            self.sink = create_sink(self.store, self.store_uri, self.wacz_fname, self.settings)
+            self.wacz_writer = WaczFileWriter(
+                sink=self.sink,
+                collection_name=self.spider_name,
+                title=self.settings["SW_WACZ_TITLE"],
+                description=self.settings["SW_WACZ_DESCRIPTION"],
+            )
+            self.writer = WarcFileWriter(
+                collection_name=self.spider_name,
+                output=self.wacz_writer,
+                robotstxt_obey=self.settings.getbool("ROBOTSTXT_OBEY"),
+                max_size=self.settings.getint("SW_WARC_MAX_SIZE", self.DEFAULT_WARC_MAX_SIZE),
+            )
+            self.writer.start_file()
+        except Exception:
+            # The spider cannot be closed at this point yet, that happens at the first response.
+            self._export_failed()
 
     def response_downloaded(self, response: Response, request: Request, spider: Spider) -> None:
+        if self._failed:
+            self._close_spider(spider)
+            return
+
+        if self.writer is None:
+            return
+
         request.meta["WARC-Date"] = get_formatted_dt_string(format=WARC_DT_FORMAT)
 
-        # Write response WARC record
-        response_record = self.writer.write_response(response, request)
-        self.stats.inc_value("webarchive/exporter/response_written", spider=spider)
-        self.stats.inc_value(
-            f"webarchive/exporter/writer_status_count/{response_record.http_headers.get_statuscode()}", 
-            spider=spider,
-        )
+        try:
+            # Write response WARC record
+            response_record = self.writer.write_response(response, request)
+            self.stats.inc_value("webarchive/exporter/response_written", spider=spider)
+            self.stats.inc_value(
+                f"webarchive/exporter/writer_status_count/{response_record.http_headers.get_statuscode()}", 
+                spider=spider,
+            )
 
-        # Write request WARC record
-        self.writer.write_request(request, concurrent_to=response_record)
-        self.stats.inc_value("webarchive/exporter/request_written", spider=spider)
+            # Write request WARC record
+            self.writer.write_request(request, concurrent_to=response_record)
+            self.stats.inc_value("webarchive/exporter/request_written", spider=spider)
+        except (WaczExportException, OSError):
+            self._export_failed()
+            self._close_spider(spider)
+            return
 
         warc_metadata = WarcMetadata(
             action="write",
@@ -180,9 +215,46 @@ class WaczExporter:
         )
         request.meta[WEBARCHIVE_META_KEY] = warc_metadata.to_dict()
 
-    def spider_closed(self, spider: Spider) -> None:
-        self.wacz_creator.create()
+    def spider_closed(self, spider: Spider) -> Union[Deferred, None]:
+        if self._failed or self.wacz_writer is None:
+            return None
+
+        try:
+            # For some destinations completing the WACZ takes a while, Scrapy waits for the returned Deferred.
+            closing = self.wacz_writer.close()
+        except Exception:
+            self._export_failed()
+            return None
+
+        backpressure_count = getattr(self.sink, "backpressure_count", 0)
+        if backpressure_count:
+            self.stats.set_value("webarchive/exporter/upload_backpressure", backpressure_count, spider=spider)
+
+        return closing
+
+    def _export_failed(self) -> None:
+        """Give up on the export after an error (to be called while handling it), and discard what was written."""
+
+        logger.error("Failed to write WACZ to %s, the export is aborted", self.export_uri, exc_info=True)
+        self._failed = True
+        self.stats.set_value("webarchive/exporter/failed", True)
+
+        try:
+            if self.wacz_writer is not None:
+                self.wacz_writer.abort()
+            elif self.sink is not None:
+                self.sink.abort()
+        except Exception:
+            logger.error("Failed to discard the incomplete WACZ at %s", self.export_uri, exc_info=True)
+
+    def _close_spider(self, spider: Spider) -> None:
+        """Stop the crawl, as there is no use in continuing it without being able to archive."""
+
+        engine = getattr(self.crawler, "engine", None)
+
+        if engine is not None:
+            engine.close_spider(spider, reason=self.CLOSE_REASON)
 
     @property
     def export_uri(self) -> str:
-        return os.path.join(self.store_uri, self.wacz_creator.wacz_fname)
+        return os.path.join(self.store_uri, self.wacz_fname)

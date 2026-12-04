@@ -2,6 +2,14 @@
 
 ## [next] - xxxx-xx-xx
 
+- Write the WACZ to its destination while the spider is running, without storing a WARC file and building the WACZ in memory first ([#37](https://github.com/q-m/scrapy-webarchive/issues/37)). See [How the WACZ archive is written](https://developers.thequestionmark.org/scrapy-webarchive/usage/#how-the-wacz-archive-is-written) - _possibly breaking change_
+    - S3 exports use a multipart upload, which also lifts the limit of 5 GiB for an archive. Configure a lifecycle rule on the bucket to remove incomplete multipart uploads of crawls that were killed
+    - On S3, the last modified date of an archive is now the start of the crawl, which is what `SW_WACZ_LOOKUP_STRATEGY` looks at
+    - The spider is closed with the reason `wacz_export_failed` when the WACZ cannot be written
+    - `WaczFileCreator` is replaced by `WaczFileWriter`, and `WarcFileWriter` writes to that instead of to disk
+- Start a new WARC file in the WACZ after 1 GB, configurable with `SW_WARC_MAX_SIZE`
+- Sort the index of the WACZ. When crawling with `SW_WACZ_CRAWL`, responses of a newly written WACZ come in that order, no longer in the order they were crawled in
+- Add `SW_EXPORT_S3_PART_SIZE`
 - Fix reading WACZ archives larger than 4 GiB from S3
 
 ## [0.5.3] - 2026-06-18

@@ -26,6 +26,24 @@ This is the output path of the WACZ file. Multiple variables can be added that a
 
 Supported variables: `spider`, `year`, `month`, `day` and `timestamp`.
 
+### `SW_WARC_MAX_SIZE`
+
+``` py title="settings.py"
+SW_WARC_MAX_SIZE = 1000000000
+```
+
+The size in bytes at which a new WARC file is started inside the WACZ. A WARC file can become somewhat larger than this, as a response and its request are always stored in the same file. Defaults to 1 GB, the size recommended by the WARC specification. Set it to `0` to store everything in a single WARC file.
+
+### `SW_EXPORT_S3_PART_SIZE`
+
+``` py title="settings.py"
+SW_EXPORT_S3_PART_SIZE = 8 * 1024 * 1024
+```
+
+The size in bytes of the parts in which the WACZ is uploaded to S3, see [How the WACZ archive is written](usage.md#how-the-wacz-archive-is-written). The minimum is 5 MiB, the default is 8 MiB. A few parts are kept in memory during the upload.
+
+S3 allows 10,000 parts for a file, while the size of the WACZ is not known when the upload starts. For that reason this is the size of the first 1,000 parts: after every 1,000 parts the size doubles. With the default, parts are at most 64 MiB for archives up to 100 GiB.
+
 ### `SW_WACZ_TITLE`
 
 This setting defines the title of the WACZ used in the `datapackage.json`, which is generated durning the WACZ creation. It will default to the spider name if it is not configured.
@@ -89,6 +107,8 @@ The strategy defined in `SW_WACZ_LOOKUP_STRATEGY` determines how files are selec
 All of them are required in order to enable this feature.
 
 ⚠️ When `SW_WACZ_SOURCE_URI` is set, these settings won't have any effect.
+
+⚠️ On S3, the last modified date of an archive is the moment its upload started, which is the start of the crawl that created it, not the end. Other storage services with an S3 API may differ in this.
 
 #### Example Scenarios
 

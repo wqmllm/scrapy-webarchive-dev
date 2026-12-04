@@ -7,22 +7,68 @@ from urllib.parse import urlparse
 from scrapy import __version__ as scrapy_version
 from scrapy.http.request import Request
 from scrapy.http.response import Response
-from typing_extensions import List, Tuple, Union
+from typing_extensions import List, Protocol, Tuple, Union
 from warcio.recordloader import ArcWarcRecord
 from warcio.statusandheaders import StatusAndHeaders
-from warcio.warcwriter import WARCWriter
+from warcio.warcwriter import BufferWARCWriter, WARCWriter
 
 from scrapy_webarchive.warc.utils import generate_warc_fname
 
 
+class WarcOutput(Protocol):
+    """Where WARC files are written to, like `scrapy_webarchive.wacz.writers.WaczFileWriter`."""
+
+    def open_warc(self, warc_fname: str) -> None:
+        """Start a new WARC file. Records are written to this file from now on."""
+        ...
+
+    def write_record(self, record: ArcWarcRecord, data: bytes) -> None:
+        """Append a WARC record to the current WARC file. `data` is the record in the form to store in the file."""
+        ...
+
+    @property
+    def warc_size(self) -> int:
+        """The number of bytes written to the current WARC file."""
+        ...
+
+
 class WarcFileWriter:
-    """Handles writing WARC files."""
+    """
+    Handles writing WARC files.
+
+    Records are not written to disk, but passed to the output one by one. When `max_size` is set, a new WARC file is
+    started once the current one has reached that number of (compressed) bytes.
+    """
 
     WARC_VERSION = WARCWriter.WARC_1_1
 
-    def __init__(self, collection_name: str, warc_fname: Union[str, None] = None) -> None:
+    def __init__(
+        self,
+        collection_name: str,
+        output: WarcOutput,
+        robotstxt_obey: bool = False,
+        max_size: int = 0,
+    ) -> None:
         self.collection_name = collection_name
-        self.warc_fname = warc_fname or generate_warc_fname(prefix=collection_name)
+        self.output = output
+        self.robotstxt_obey = robotstxt_obey
+        self.max_size = max_size
+        self.warc_fname: Union[str, None] = None
+        self.serial = -1
+
+    def start_file(self) -> None:
+        """Start a new WARC file, which begins with a warcinfo record."""
+
+        self.serial += 1
+        self.warc_fname = generate_warc_fname(prefix=self.collection_name, serial=self.serial)
+        self.output.open_warc(self.warc_fname)
+        self.write_warcinfo()
+
+    def _start_file_when_needed(self) -> None:
+        """Start a new WARC file if there is none yet, or if the current one has reached its maximum size."""
+
+        if self.warc_fname is None or (self.max_size and self.output.warc_size >= self.max_size):
+            self.start_file()
 
     def write_record(
         self, 
@@ -36,25 +82,28 @@ class WarcFileWriter:
     ) -> ArcWarcRecord:
         """Write any WARC record (response or request) to a WARC file."""
 
-        with open(self.warc_fname, "ab") as fh:
-            writer = WARCWriter(fh, gzip=True, warc_version=self.WARC_VERSION)
-            http_headers = StatusAndHeaders(statusline=http_line, headers=headers, is_http_request=True)
-            payload = BytesIO(content)
+        writer = BufferWARCWriter(gzip=True, warc_version=self.WARC_VERSION)
+        http_headers = StatusAndHeaders(statusline=http_line, headers=headers, is_http_request=True)
+        payload = BytesIO(content)
 
-            record = writer.create_warc_record(
-                uri=url,
-                record_type=record_type,
-                payload=payload,
-                http_headers=http_headers,
-                warc_headers=warc_headers,
-                warc_content_type=content_type,
-            )
-            writer.write_record(record)
+        record = writer.create_warc_record(
+            uri=url,
+            record_type=record_type,
+            payload=payload,
+            http_headers=http_headers,
+            warc_headers=warc_headers,
+            warc_content_type=content_type,
+        )
+        writer.write_record(record)
+        self.output.write_record(record, writer.get_contents())
         
         return record
 
     def write_response(self, response: Response, request: Request) -> ArcWarcRecord:
         """Write a WARC-Type: response record."""
+
+        # Only here, so that a response and its request end up in the same WARC file.
+        self._start_file_when_needed()
 
         record_id = self.__record_id()
         warc_headers = StatusAndHeaders(
@@ -89,6 +138,9 @@ class WarcFileWriter:
     def write_request(self, request: Request, concurrent_to: ArcWarcRecord):
         """Write a WARC-Type: request record."""
 
+        if self.warc_fname is None:
+            self.start_file()
+
         record_id = self.__record_id()
         warc_headers = StatusAndHeaders(
             "",
@@ -120,7 +172,7 @@ class WarcFileWriter:
         )
         return record
 
-    def write_warcinfo(self, robotstxt_obey: bool) -> None:
+    def write_warcinfo(self) -> None:
         """Write WARC-Type: warcinfo record."""
 
         content = {
@@ -128,13 +180,13 @@ class WarcFileWriter:
             "format": f"WARC file version {self._warc_version_number}",
             "conformsTo": f"https://iipc.github.io/warc-specifications/specifications/warc-format/warc-{self._warc_version_number}/",
             "isPartOf": self.collection_name,
-            "robots": "obey" if robotstxt_obey else "ignore",
+            "robots": "obey" if self.robotstxt_obey else "ignore",
         }
 
-        with open(self.warc_fname, "ab") as fh:
-            writer = WARCWriter(fh, gzip=True)
-            record = writer.create_warcinfo_record(filename=self.warc_fname, info=content)
-            writer.write_record(record)
+        writer = BufferWARCWriter(gzip=True)
+        record = writer.create_warcinfo_record(filename=self.warc_fname, info=content)
+        writer.write_record(record)
+        self.output.write_record(record, writer.get_contents())
 
     @property
     def _warc_version_number(self):
